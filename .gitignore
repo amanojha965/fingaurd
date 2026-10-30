@@ -1,0 +1,58 @@
+# ==============================================================================
+# FinGuard — Git Ignore Rules
+# ==============================================================================
+
+# Python Bytecode, Packaging & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment Variables & Secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.local.env
+frontend/.env
+frontend/.env.*
+
+# Logs, Audit Ledger & Evaluation Outputs
+logs/
+*.jsonl
+*.log
+evals/results/
+
+# Frontend (Node / Vite / TypeScript)
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/.vite/
+*.tsbuildinfo
+
+# Temporary / Reference Clones
+_ref_repo/
+
+# IDE & OS Files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
