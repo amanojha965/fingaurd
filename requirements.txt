@@ -1,0 +1,23 @@
+# Core Web & API Framework
+fastapi==0.170.4
+uvicorn==0.58.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+
+# SQL AST Firewall & PostgreSQL Driver
+sqlglot==30.41.0
+psycopg[binary]==3.3.11
+
+# Model Context Protocol (MCP) Server
+fastmcp==4.2.12
+
+# LLM Clients & HTTP Transport
+google-genai==3.12.0
+httpx==0.29.0
+
+# Configuration & Utilities
+PyYAML==6.0.5
+python-dotenv==1.2.5
+
+# Testing
+pytest==9.2.0
