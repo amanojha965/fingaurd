@@ -1,0 +1,172 @@
+# ==============================================================================
+# FinGuard — Governed Lending & Customer Retention Semantic Layer
+# Single source of truth for KPI formulas, table relationships, PII rules,
+# and NULL/refund edge-case semantics.
+# ==============================================================================
+
+version: "1.0"
+domain: "financial_lending_analytics"
+dialect: "postgres"
+
+governance:
+  pii_columns_blocked:
+    customers:
+      - email
+      - phone
+      - ssn_last4
+  allowed_tables:
+    - customers
+    - loans
+    - repayments
+    - credit_events
+  mandatory_rules:
+    - "Never reference PII columns (email, phone, ssn_last4) or use SELECT * on customers."
+    - "Exclude repayments with status = 'refunded' from collected cash, repayment counts, and on-time ratios."
+    - "Missed repayments have paid_date IS NULL; use COALESCE(paid_date, CURRENT_DATE) when calculating delinquency days past due."
+    - "Always use LEFT JOIN with COALESCE when questions include customers with zero loans or active loans with zero repayments."
+
+tables:
+  customers:
+    description: "Borrower master table (non-PII analytic attributes only)."
+    primary_key: customer_id
+    allowed_columns:
+      customer_id: "INT — Unique customer identifier"
+      full_name: "VARCHAR — Customer display name"
+      segment: "VARCHAR — Credit segment ('prime', 'near_prime', 'subprime', 'small_business')"
+      city: "VARCHAR — Customer city"
+      region: "VARCHAR — Geographic region ('Northeast', 'Midwest', 'South', 'West')"
+      created_at: "TIMESTAMPTZ — Account creation timestamp"
+    blocked_pii_columns: [email, phone, ssn_last4]
+
+  loans:
+    description: "Originated loans per customer with principal, APR, tenure, and lifecycle status."
+    primary_key: loan_id
+    foreign_keys:
+      customer_id: "customers.customer_id"
+    columns:
+      loan_id: "INT — Unique loan identifier"
+      customer_id: "INT — Foreign key to customers.customer_id"
+      loan_type: "VARCHAR — Product type ('personal', 'auto', 'mortgage', 'small_business', 'credit_builder')"
+      principal_amount: "NUMERIC(12,2) — Original disbursed principal"
+      interest_rate: "NUMERIC(5,2) — Annual percentage rate (APR)"
+      tenure_months: "INT — Contractual loan term in months"
+      status: "VARCHAR — Loan status ('active', 'closed', 'defaulted', 'charged_off')"
+      disbursed_at: "DATE — Origination/disbursement date"
+      maturity_at: "DATE — Contractual maturity date"
+
+  repayments:
+    description: "Scheduled loan repayment installments and settlement outcomes."
+    primary_key: repayment_id
+    foreign_keys:
+      loan_id: "loans.loan_id"
+    columns:
+      repayment_id: "INT — Unique installment identifier"
+      loan_id: "INT — Foreign key to loans.loan_id"
+      due_date: "DATE — Scheduled payment due date"
+      paid_date: "DATE (nullable) — Actual payment date; NULL when status = 'missed'"
+      amount_due: "NUMERIC(12,2) — Scheduled installment amount"
+      amount_paid: "NUMERIC(12,2) — Gross recorded payment (for 'refunded', represents reversed payment and MUST be excluded from net collections)"
+      status: "VARCHAR — Installment outcome ('on_time', 'late', 'missed', 'refunded')"
+
+  credit_events:
+    description: "Credit bureau events and score deltas linked to borrowers."
+    primary_key: event_id
+    foreign_keys:
+      customer_id: "customers.customer_id"
+    columns:
+      event_id: "INT — Unique credit event identifier"
+      customer_id: "INT — Foreign key to customers.customer_id"
+      event_type: "VARCHAR — Event type ('hard_inquiry', 'delinquency_30d', 'delinquency_60d', 'delinquency_90d', 'credit_limit_increase', 'payoff', 'charge_off', 'bureau_score_refresh')"
+      score_delta: "INT — Credit score change caused by event (positive or negative)"
+      event_date: "DATE — Event occurrence date"
+
+kpis:
+  net_default_rate:
+    display_name: "Net Default Rate (%)"
+    description: >
+      Principal-weighted percentage of total originated loan principal that is currently
+      in 'defaulted' or 'charged_off' status. Always includes BOTH 'defaulted' and 'charged_off'.
+    sql_formula: >
+      ROUND(100.0 * COALESCE(SUM(CASE WHEN l.status IN ('defaulted', 'charged_off') THEN l.principal_amount ELSE 0 END), 0)
+      / NULLIF(SUM(l.principal_amount), 0), 2)
+    unit: "percent"
+    grain: "portfolio / segment / region / loan_type"
+    pitfalls:
+      - "Do NOT omit 'charged_off'; both 'defaulted' and 'charged_off' represent credit loss defaults."
+      - "Do NOT weight by loan count unless explicitly asked for loan-count default rate."
+
+  churned_borrower:
+    display_name: "Churned Borrower Definition"
+    description: >
+      A borrower who has at least one 'closed' loan, has ZERO 'active', 'defaulted', or
+      'charged_off' loans, and whose latest closed loan matured more than 90 days ago
+      (MAX(maturity_at) < CURRENT_DATE - INTERVAL '90 days').
+    sql_condition: >
+      COUNT(*) FILTER (WHERE l.status = 'closed') >= 1
+      AND COUNT(*) FILTER (WHERE l.status IN ('active', 'defaulted', 'charged_off')) = 0
+      AND MAX(l.maturity_at) FILTER (WHERE l.status = 'closed') < CURRENT_DATE - INTERVAL '90 days'
+    unit: "borrower_count"
+    grain: "customer_id"
+    pitfalls:
+      - "Borrowers with zero loans are NOT churned borrowers."
+      - "Borrowers with a closed loan maturing within the last 90 days are retained/recent, NOT churned."
+
+  active_loan_exposure:
+    display_name: "Active Loan Exposure"
+    description: >
+      Total remaining unpaid principal exposure across 'active' loans, computed per active loan
+      as principal_amount minus cumulative non-refunded repayments ('on_time' and 'late'),
+      clamped at zero via GREATEST(..., 0). Uses LEFT JOIN so active loans with zero repayments
+      retain full principal_amount exposure.
+    sql_formula: >
+      COALESCE(SUM(loan_exp.remaining_exposure), 0)
+      -- where per active loan in subquery/CTE:
+      -- GREATEST(l.principal_amount - COALESCE(SUM(CASE WHEN r.status IN ('on_time', 'late') THEN r.amount_paid ELSE 0 END), 0), 0) AS remaining_exposure
+    unit: "currency_usd"
+    grain: "portfolio / customer / segment / loan_type"
+    pitfalls:
+      - "Must exclude 'refunded' repayments when subtracting collected payments."
+      - "Must use LEFT JOIN loans -> repayments so newly disbursed active loans with 0 repayments are not dropped."
+
+  on_time_repayment_ratio:
+    display_name: "On-Time Repayment Ratio (%)"
+    description: >
+      Percentage of valid scheduled installments paid on time. Excludes 'refunded' installments
+      from both numerator and denominator so reversed transactions do not distort collection quality.
+    sql_formula: >
+      ROUND(100.0 * COUNT(*) FILTER (WHERE r.status = 'on_time')
+      / NULLIF(COUNT(*) FILTER (WHERE r.status IN ('on_time', 'late', 'missed')), 0), 2)
+    unit: "percent"
+    grain: "portfolio / loan_type / segment / region"
+    pitfalls:
+      - "Always exclude r.status = 'refunded' from the denominator; do NOT divide by COUNT(*)."
+
+  delinquency_bucket:
+    display_name: "Delinquency Aging Bucket"
+    description: >
+      Standardized aging classification of scheduled repayments excluding 'refunded' rows.
+      Days past due (DPD) is computed as (COALESCE(r.paid_date, CURRENT_DATE) - r.due_date)
+      to safely handle missed installments where paid_date IS NULL.
+    sql_formula: >
+      CASE
+        WHEN r.status = 'on_time' OR (COALESCE(r.paid_date, CURRENT_DATE) - r.due_date) <= 0 THEN 'current'
+        WHEN (COALESCE(r.paid_date, CURRENT_DATE) - r.due_date) BETWEEN 1 AND 30 THEN '1-30 DPD'
+        WHEN (COALESCE(r.paid_date, CURRENT_DATE) - r.due_date) BETWEEN 31 AND 60 THEN '31-60 DPD'
+        WHEN (COALESCE(r.paid_date, CURRENT_DATE) - r.due_date) BETWEEN 61 AND 90 THEN '61-90 DPD'
+        ELSE '90+ DPD'
+      END
+    filter_rule: "WHERE r.status <> 'refunded'"
+    unit: "category"
+    grain: "repayment_id"
+    pitfalls:
+      - "Do NOT subtract NULL paid_date directly without COALESCE(paid_date, CURRENT_DATE), otherwise missed installments become NULL."
+      - "Always filter out r.status = 'refunded' before bucketing."
+
+  net_collected_repayments:
+    display_name: "Net Collected Repayments"
+    description: >
+      Total cash collected from settled repayments excluding 'refunded' transactions.
+    sql_formula: >
+      COALESCE(SUM(CASE WHEN r.status IN ('on_time', 'late') THEN r.amount_paid ELSE 0 END), 0)
+    unit: "currency_usd"
+    grain: "loan / customer / region / period"
