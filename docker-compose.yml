@@ -1,0 +1,67 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: finguard-postgres
+    environment:
+      POSTGRES_DB: finguard
+      POSTGRES_USER: finguard_admin
+      POSTGRES_PASSWORD: finguard_admin_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - finguard_pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finguard_admin -d finguard"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: finguard-api
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      DATABASE_URL: postgresql://finguard_admin:finguard_admin_pass@postgres:5432/finguard
+      READONLY_DATABASE_URL: postgresql://finguard_readonly:finguard_readonly_pass@postgres:5432/finguard
+      MAX_RETRIES: ${MAX_RETRIES:-2}
+      MAX_ROWS: ${MAX_ROWS:-100}
+      QUERY_TIMEOUT_MS: ${QUERY_TIMEOUT_MS:-5000}
+      MAX_QUERY_COST: ${MAX_QUERY_COST:-10000.0}
+      SEMANTIC_LAYER_PATH: /app/semantic/semantic_layer.yaml
+      LEDGER_PATH: /app/logs/finguard_ledger.jsonl
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+    container_name: finguard-frontend
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  finguard_pgdata:
